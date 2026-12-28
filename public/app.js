@@ -168,6 +168,7 @@ async function loadState() {
       STATE.darkMode = data.settings.darkMode || false;
       STATE.soundEnabled = data.settings.soundEnabled !== false;
       achievements = data.settings.achievements || {};
+      STATE.isMasterPlanOwner = !!data.settings.isMasterPlanOwner;
     }
 
     if (data.habits && Array.isArray(data.habits) && data.habits.length > 0) {
@@ -378,6 +379,7 @@ async function init() {
 
   populateSelectors();
   buildGrid();
+  buildMobileTodayChecklist();
   buildWeekTabs();
   drawAllCharts();
   updateProgressTable();
@@ -395,6 +397,7 @@ async function init() {
   renderWishlistItems();
   fetchLeaderboard();
   bindEvents();
+  initMasterPlan();
 
   updateThemeButton();
   updateSoundButton();
@@ -612,6 +615,8 @@ function buildGrid() {
   numRow.innerHTML = '<th class="habit-header-name"></th><th class="habit-header-pct"></th><th class="habit-header-goal"></th>';
   const now = new Date();
   const isCurrentMonth = STATE.currentMonth === now.getMonth() && STATE.currentYear === now.getFullYear();
+  const isFutureMonth = (STATE.currentYear > now.getFullYear()) ||
+                        (STATE.currentYear === now.getFullYear() && STATE.currentMonth > now.getMonth());
   const todayIndex = now.getDate() - 1;
 
   for (let d = 0; d < daysInMonth; d++) {
@@ -2857,6 +2862,594 @@ function init3DAvatarCanvas() {
   } catch (e) {
     console.log('3D Canvas Init Error:', e);
   }
+}
+
+/* ─────────────────────────────────────────────
+   OWNER-ONLY MASTER STUDY & REVISION TRACKER
+   (Zero plan data lives client-side; server enforces owner email)
+   ───────────────────────────────────────────── */
+
+const MP_STATE = {
+  plan: null,
+  progress: { dailyChecks: {}, phaseChecks: {}, mistakeNotes: '' },
+  activeTab: 'daily',
+  selectedDate: getLocalDateKey(new Date()),
+  collapsed: false,
+  notesDirty: false,
+  notesStatus: 'Synced ✓',
+  notesTimer: null,
+};
+
+function getLocalDateKey(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function parseLocalDateKey(dateKey) {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+function shiftDateKey(dateKey, deltaDays) {
+  const dt = parseLocalDateKey(dateKey);
+  dt.setDate(dt.getDate() + deltaDays);
+  return getLocalDateKey(dt);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function daysUntilDate(isoDate) {
+  const today = parseLocalDateKey(getLocalDateKey(new Date()));
+  const target = parseLocalDateKey(isoDate);
+  return Math.round((target - today) / (1000 * 60 * 60 * 24));
+}
+
+function formatReadableDateKey(dateKey) {
+  const dt = parseLocalDateKey(dateKey);
+  return dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+async function initMasterPlan() {
+  const container = document.getElementById('master-plan-section');
+  if (!container || !STATE.isMasterPlanOwner) return;
+
+  try {
+    MP_STATE.collapsed = localStorage.getItem('mp_collapsed') === '1';
+  } catch (_) {}
+
+  await fetchMasterPlanData();
+  if (!MP_STATE.plan) return;
+
+  // Inject mobile nav tab strictly for authorized owner
+  const mobileNav = document.getElementById('mobile-nav-bar');
+  if (mobileNav && !mobileNav.querySelector('[data-section="masterplan"]')) {
+    const btn = document.createElement('button');
+    btn.className = 'mobile-nav-btn';
+    btn.dataset.section = 'masterplan';
+    btn.textContent = '🎯 PSC Plan';
+    const firstBtn = mobileNav.querySelector('[data-section="all"]');
+    if (firstBtn && firstBtn.nextSibling) {
+      mobileNav.insertBefore(btn, firstBtn.nextSibling);
+    } else {
+      mobileNav.appendChild(btn);
+    }
+  }
+
+  container.style.display = 'block';
+  renderMasterPlan();
+
+  window.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushMasterPlanNotes();
+    } else if (document.visibilityState === 'visible' && STATE.isMasterPlanOwner) {
+      fetchMasterPlanData().then(() => {
+        if (MP_STATE.plan) renderMasterPlan();
+      });
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    flushMasterPlanNotes();
+  });
+}
+
+async function fetchMasterPlanData() {
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan'), {
+      headers: getAuthHeaders(),
+      cache: 'no-store'
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!data || !data.plan) return false;
+    MP_STATE.plan = data.plan;
+    const serverProgress = data.progress || {};
+    MP_STATE.progress = {
+      dailyChecks: serverProgress.dailyChecks || {},
+      phaseChecks: serverProgress.phaseChecks || {},
+      mistakeNotes: MP_STATE.notesDirty ? MP_STATE.progress.mistakeNotes : (serverProgress.mistakeNotes || ''),
+      updatedAt: serverProgress.updatedAt || null
+    };
+    return true;
+  } catch (err) {
+    console.error('Master plan fetch failed:', err);
+    return false;
+  }
+}
+
+function getPhaseCounts(phase) {
+  let total = 0;
+  let done = 0;
+  const checks = MP_STATE.progress.phaseChecks || {};
+  phase.groups.forEach(g => {
+    g.items.forEach(item => {
+      total++;
+      if (checks[item.id]) done++;
+    });
+  });
+  return { done, total };
+}
+
+function getAllPhaseCounts() {
+  let done = 0;
+  let total = 0;
+  (MP_STATE.plan?.phases || []).forEach(p => {
+    const c = getPhaseCounts(p);
+    done += c.done;
+    total += c.total;
+  });
+  return { done, total };
+}
+
+function getDailyCounts(dateKey) {
+  const total = (MP_STATE.plan?.dailyRoutine || []).length;
+  const dayMap = (MP_STATE.progress.dailyChecks && MP_STATE.progress.dailyChecks[dateKey]) || {};
+  let done = 0;
+  (MP_STATE.plan?.dailyRoutine || []).forEach(item => {
+    if (dayMap[item.id]) done++;
+  });
+  return { done, total };
+}
+
+function findPhaseItemForDate(dateKey) {
+  for (const phase of (MP_STATE.plan?.phases || [])) {
+    for (const group of phase.groups) {
+      for (const item of group.items) {
+        if (item.isoDate === dateKey) {
+          return { phase, item };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function toggleMasterDailyItem(dateKey, itemId) {
+  if (!MP_STATE.progress.dailyChecks[dateKey]) {
+    MP_STATE.progress.dailyChecks[dateKey] = {};
+  }
+  const prev = !!MP_STATE.progress.dailyChecks[dateKey][itemId];
+  const next = !prev;
+  MP_STATE.progress.dailyChecks[dateKey][itemId] = next;
+  playSound(next ? 'check' : 'uncheck');
+  renderMasterPlan();
+
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/toggle-daily'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ dateKey, itemId, checked: next })
+    });
+    if (!res.ok) throw new Error('Save failed');
+  } catch (err) {
+    MP_STATE.progress.dailyChecks[dateKey][itemId] = prev;
+    renderMasterPlan();
+    showToast('Could not sync check — please check your connection.', '⚠️');
+  }
+}
+
+async function toggleMasterPhaseItem(itemId) {
+  const prev = !!(MP_STATE.progress.phaseChecks && MP_STATE.progress.phaseChecks[itemId]);
+  const next = !prev;
+  if (!MP_STATE.progress.phaseChecks) MP_STATE.progress.phaseChecks = {};
+  MP_STATE.progress.phaseChecks[itemId] = next;
+  playSound(next ? 'check' : 'uncheck');
+  renderMasterPlan();
+
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/toggle-phase'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ itemId, checked: next })
+    });
+    if (!res.ok) throw new Error('Save failed');
+  } catch (err) {
+    MP_STATE.progress.phaseChecks[itemId] = prev;
+    renderMasterPlan();
+    showToast('Could not sync milestone — please check your connection.', '⚠️');
+  }
+}
+
+function scheduleMasterPlanNotesSave(value) {
+  MP_STATE.progress.mistakeNotes = value;
+  MP_STATE.notesDirty = true;
+  MP_STATE.notesStatus = 'Saving...';
+  const statusEl = document.getElementById('mp-sync-status');
+  if (statusEl) {
+    statusEl.textContent = MP_STATE.notesStatus;
+    statusEl.style.color = '#fbbf24';
+  }
+  clearTimeout(MP_STATE.notesTimer);
+  MP_STATE.notesTimer = setTimeout(() => flushMasterPlanNotes(), 900);
+}
+
+async function flushMasterPlanNotes() {
+  if (!MP_STATE.notesDirty || !STATE.isMasterPlanOwner) return;
+  clearTimeout(MP_STATE.notesTimer);
+  const textToSave = MP_STATE.progress.mistakeNotes || '';
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/notes'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ mistakeNotes: textToSave })
+    });
+    if (!res.ok) throw new Error('Save failed');
+    MP_STATE.notesDirty = false;
+    MP_STATE.notesStatus = 'Synced to cloud ✓';
+    const statusEl = document.getElementById('mp-sync-status');
+    if (statusEl) {
+      statusEl.textContent = MP_STATE.notesStatus;
+      statusEl.style.color = '#34d399';
+    }
+  } catch (err) {
+    MP_STATE.notesStatus = 'Save failed — tap Save Notes';
+    const statusEl = document.getElementById('mp-sync-status');
+    if (statusEl) {
+      statusEl.textContent = MP_STATE.notesStatus;
+      statusEl.style.color = '#f87171';
+    }
+  }
+}
+
+function renderMasterPlan() {
+  const container = document.getElementById('master-plan-section');
+  const plan = MP_STATE.plan;
+  if (!container || !plan) return;
+
+  const dailyCounts = getDailyCounts(MP_STATE.selectedDate);
+  const dailyPct = dailyCounts.total ? Math.round((dailyCounts.done / dailyCounts.total) * 100) : 0;
+  const allPhases = getAllPhaseCounts();
+  const phasePct = allPhases.total ? Math.round((allPhases.done / allPhases.total) * 100) : 0;
+
+  const milestoneHtml = (plan.milestones || []).map(ms => {
+    const diff = daysUntilDate(ms.date);
+    const sub = diff > 0 ? `${diff} days left` : diff === 0 ? 'TODAY!' : `${Math.abs(diff)} days ago`;
+    return `
+      <div class="mp-stat-pill">
+        <span class="mp-stat-label">${escapeHtml(ms.label)}</span>
+        <span class="mp-stat-value">${escapeHtml(ms.display)}</span>
+        <span class="mp-stat-sub">${escapeHtml(sub)}</span>
+      </div>
+    `;
+  }).join('');
+
+  const phaseTabButtons = (plan.phases || []).map(p => {
+    const c = getPhaseCounts(p);
+    const emoji = p.id === 'phase1' ? '⚡' : p.id === 'phase2' ? '📚' : p.id === 'phase3' ? '🔥' : '🏁';
+    return `<button type="button" class="mp-tab-btn ${MP_STATE.activeTab === p.id ? 'active' : ''}" data-mp-tab="${escapeHtml(p.id)}">${emoji} ${escapeHtml(p.shortTitle)} (${c.done}/${c.total})</button>`;
+  }).join('');
+
+  let bodyHtml = '';
+  if (!MP_STATE.collapsed) {
+    let tabContentHtml = '';
+    if (MP_STATE.activeTab === 'daily') {
+      tabContentHtml = renderMasterDailyTab(plan, dailyCounts, dailyPct);
+    } else if (MP_STATE.activeTab === 'revision') {
+      tabContentHtml = renderMasterRevisionTab(plan);
+    } else if (MP_STATE.activeTab === 'mistakes') {
+      tabContentHtml = renderMasterNotesTab();
+    } else {
+      const activePhase = (plan.phases || []).find(p => p.id === MP_STATE.activeTab);
+      if (activePhase) tabContentHtml = renderMasterPhaseTab(activePhase);
+    }
+
+    bodyHtml = `
+      <div class="mp-strategy-box">
+        <strong>Core Strategy:</strong> ${escapeHtml(plan.coreStrategy)}
+      </div>
+      <div class="mp-stats-strip">
+        <div class="mp-stat-pill">
+          <span class="mp-stat-label">Routine (${escapeHtml(MP_STATE.selectedDate === getLocalDateKey(new Date()) ? 'Today' : MP_STATE.selectedDate)})</span>
+          <span class="mp-stat-value">${dailyCounts.done} / ${dailyCounts.total} (${dailyPct}%)</span>
+          <div class="mp-progress-track"><div class="mp-progress-fill" style="width:${dailyPct}%;"></div></div>
+        </div>
+        <div class="mp-stat-pill">
+          <span class="mp-stat-label">8-Month Roadmap</span>
+          <span class="mp-stat-value">${allPhases.done} / ${allPhases.total} (${phasePct}%)</span>
+          <div class="mp-progress-track"><div class="mp-progress-fill" style="width:${phasePct}%;"></div></div>
+        </div>
+        ${milestoneHtml}
+      </div>
+      <div class="mp-tabs" role="tablist">
+        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'daily' ? 'active' : ''}" data-mp-tab="daily">⏰ Daily (${dailyCounts.done}/${dailyCounts.total})</button>
+        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'revision' ? 'active' : ''}" data-mp-tab="revision">🔁 4-Layer Revision</button>
+        ${phaseTabButtons}
+        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'mistakes' ? 'active' : ''}" data-mp-tab="mistakes">📓 Mistake Notebook</button>
+      </div>
+      <div class="mp-tab-body">${tabContentHtml}</div>
+    `;
+  }
+
+  container.innerHTML = `
+    <div class="mp-header">
+      <div class="mp-title-wrap">
+        <span class="mp-eyebrow">${escapeHtml(plan.eyebrow)}</span>
+        <h2 class="mp-title">${escapeHtml(plan.title)}</h2>
+        <p class="mp-subtitle">${escapeHtml(plan.subtitle)}</p>
+      </div>
+      <button type="button" class="mp-collapse-btn" id="mp-collapse-btn">${MP_STATE.collapsed ? '▸ Expand Plan' : '▾ Collapse'}</button>
+    </div>
+    ${bodyHtml}
+  `;
+
+  bindMasterPlanEvents(container);
+}
+
+function renderMasterDailyTab(plan, dailyCounts, dailyPct) {
+  const dateKey = MP_STATE.selectedDate;
+  const dateObj = parseLocalDateKey(dateKey);
+  const weekday = dateObj.getDay();
+  const weekdayName = dateObj.toLocaleDateString('en-US', { weekday: 'short' });
+  const rotationToday = (plan.weekdayRotation && plan.weekdayRotation[weekday]) || 'Review';
+  const isPostJan25 = dateKey >= '2027-01-25';
+  const isRestDay = dateKey === '2027-01-24';
+  const modeBadge = isRestDay
+    ? '<span class="mp-badge mp-badge-prelims">😴 Rest Day before Phase 2</span>'
+    : isPostJan25
+      ? '<span class="mp-badge mp-badge-prelims">📚 Phase 2+ Mode: Degree Prelims + Big 3</span>'
+      : '<span class="mp-badge mp-badge-si">⚡ Phase 1 Mode: SI Mains Priority</span>';
+
+  const matched = findPhaseItemForDate(dateKey);
+  let targetCardHtml = '';
+  if (matched) {
+    const tChecked = !!(MP_STATE.progress.phaseChecks && MP_STATE.progress.phaseChecks[matched.item.id]);
+    targetCardHtml = `
+      <div class="mp-today-target">
+        <button type="button" class="mp-check-btn ${tChecked ? 'checked' : ''}" data-mp-phase-id="${escapeHtml(matched.item.id)}" role="checkbox" aria-checked="${tChecked}">${tChecked ? '✓' : ''}</button>
+        <div class="mp-today-target-body">
+          <div class="mp-today-target-label">📅 Syllabus Target — ${escapeHtml(matched.item.date)}</div>
+          <div class="mp-today-target-grid">
+            <div><strong style="color:#fda4af;">SI Mains:</strong> ${escapeHtml(matched.item.col1)}</div>
+            ${matched.item.col2 ? `<div><strong style="color:#6ee7b7;">Prelims:</strong> ${escapeHtml(matched.item.col2)}</div>` : ''}
+            ${matched.item.col3 ? `<div><strong style="color:#d8b4fe;">Special:</strong> ${escapeHtml(matched.item.col3)}</div>` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const dayMap = (MP_STATE.progress.dailyChecks && MP_STATE.progress.dailyChecks[dateKey]) || {};
+  const rowsHtml = (plan.dailyRoutine || []).map(item => {
+    const isChecked = !!dayMap[item.id];
+    let actionHtml = escapeHtml(item.action);
+    if (item.preJan23 && item.postJan25) {
+      if (isRestDay) {
+        actionHtml = '<strong>Rest completely today before Phase 2 starts tomorrow.</strong>';
+      } else if (isPostJan25) {
+        actionHtml = `<strong>Active now:</strong> ${escapeHtml(item.postJan25)}<span class="mp-row-alt">Before Jan 23: ${escapeHtml(item.preJan23)}</span>`;
+      } else {
+        actionHtml = `<strong>Active now:</strong> ${escapeHtml(item.preJan23)}<span class="mp-row-alt">Jan 25+ shift: ${escapeHtml(item.postJan25)}</span>`;
+      }
+    } else if (item.isRotation) {
+      actionHtml = `<strong>${escapeHtml(weekdayName)} focus: ${escapeHtml(rotationToday)}</strong><span class="mp-row-alt">${escapeHtml(item.action)}</span>`;
+    }
+    return `
+      <div class="mp-row ${isChecked ? 'mp-checked' : ''}">
+        <button type="button" class="mp-check-btn ${isChecked ? 'checked' : ''}" data-mp-daily-id="${escapeHtml(item.id)}" role="checkbox" aria-checked="${isChecked}" aria-label="Toggle ${escapeHtml(item.block)}">${isChecked ? '✓' : ''}</button>
+        <div class="mp-row-content">
+          <span class="mp-time-pill"><span class="mp-cat-dot mp-cat-${escapeHtml(item.category || 'study')}"></span>${escapeHtml(item.time)}</span>
+          <span class="mp-row-title">${escapeHtml(item.block)}</span>
+          <span class="mp-row-text">${actionHtml}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="mp-date-bar">
+      <div class="mp-date-nav">
+        <button type="button" class="mp-nav-btn" id="mp-prev-day" aria-label="Previous day">◀</button>
+        <span class="mp-date-display">${escapeHtml(formatReadableDateKey(dateKey))}</span>
+        <button type="button" class="mp-nav-btn" id="mp-next-day" aria-label="Next day">▶</button>
+        <button type="button" class="mp-nav-btn" id="mp-today-btn">Today</button>
+        <input type="date" id="mp-date-input" value="${escapeHtml(dateKey)}" aria-label="Jump to date">
+      </div>
+      <div class="mp-context-badges">
+        ${modeBadge}
+        <span class="mp-badge mp-badge-rotation">🛡️ ${escapeHtml(weekdayName)}: ${escapeHtml(rotationToday)}</span>
+      </div>
+    </div>
+    ${targetCardHtml}
+    <div class="mp-progress-header">
+      <span>Daily Master Routine (8:00 AM – 12:00 AM)</span>
+      <span>${dailyCounts.done} / ${dailyCounts.total} ticked (${dailyPct}%)</span>
+    </div>
+    <div class="mp-progress-track"><div class="mp-progress-fill" style="width:${dailyPct}%;"></div></div>
+    <div class="mp-list">${rowsHtml}</div>
+  `;
+}
+
+function renderMasterRevisionTab(plan) {
+  const cards = (plan.revisionLayers || []).map(r => `
+    <div class="mp-revision-card">
+      <div class="mp-row-title" style="font-size:14.5px;">${escapeHtml(r.layer)}</div>
+      <span class="mp-revision-when">⏱ ${escapeHtml(r.when)}</span>
+      <div class="mp-row-text">${escapeHtml(r.method)}</div>
+      ${r.altWhen ? `<div class="mp-row-alt">${escapeHtml(r.altWhen)}</div>` : ''}
+    </div>
+  `).join('');
+
+  return `
+    <div class="mp-progress-header">
+      <span>The 4-Layer Revision System (Non-Negotiable Rules)</span>
+    </div>
+    <div class="mp-revision-grid">${cards}</div>
+  `;
+}
+
+function renderMasterPhaseTab(phase) {
+  const counts = getPhaseCounts(phase);
+  const pct = counts.total ? Math.round((counts.done / counts.total) * 100) : 0;
+  const cols = phase.columns || [];
+  const isThreeCol = cols.length === 3;
+  const checks = MP_STATE.progress.phaseChecks || {};
+
+  const headHtml = `
+    <div class="mp-phase-grid-head ${isThreeCol ? 'cols-3' : ''}">
+      <div>✓</div>
+      <div>${escapeHtml(cols[0] || '')}</div>
+      <div>${escapeHtml(cols[1] || '')}</div>
+      <div>${escapeHtml(cols[2] || '')}</div>
+      ${!isThreeCol ? `<div>${escapeHtml(cols[3] || '')}</div>` : ''}
+    </div>
+  `;
+
+  const groupsHtml = phase.groups.map(group => {
+    const itemsHtml = group.items.map(item => {
+      const checked = !!checks[item.id];
+      const typeCls = item.type === 'review' ? 'mp-row-review' : item.type === 'exam' ? 'mp-row-exam' : item.type === 'sunday' ? 'mp-row-sunday' : '';
+      return `
+        <div class="mp-row ${typeCls} ${checked ? 'mp-checked' : ''}">
+          <button type="button" class="mp-check-btn ${checked ? 'checked' : ''}" data-mp-phase-id="${escapeHtml(item.id)}" role="checkbox" aria-checked="${checked}" aria-label="Toggle ${escapeHtml(item.date)}">${checked ? '✓' : ''}</button>
+          <div class="mp-phase-cols ${isThreeCol ? 'cols-3' : ''}">
+            <div class="mp-phase-date">${escapeHtml(item.date)}</div>
+            <div class="mp-row-text ${item.spanAll ? 'mp-phase-col-span' : ''}">
+              <span class="mp-col-label">${escapeHtml(cols[1] || '')}</span>
+              ${escapeHtml(item.col1)}
+            </div>
+            ${!item.spanAll ? `
+              <div class="mp-row-text">
+                <span class="mp-col-label">${escapeHtml(cols[2] || '')}</span>
+                ${escapeHtml(item.col2 || '')}
+              </div>
+              ${!isThreeCol ? `
+                <div class="mp-row-text">
+                  <span class="mp-col-label">${escapeHtml(cols[3] || '')}</span>
+                  ${escapeHtml(item.col3 || '')}
+                </div>
+              ` : ''}
+            ` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+    return `<div class="mp-group-header">${escapeHtml(group.label)}</div><div class="mp-list" style="margin-top:0;">${itemsHtml}</div>`;
+  }).join('');
+
+  return `
+    <div style="margin-bottom:10px;">
+      <div class="mp-row-title" style="font-size:15px; margin-bottom:4px;">${escapeHtml(phase.title)}</div>
+      <div class="mp-row-text">${escapeHtml(phase.subtitle)}</div>
+    </div>
+    <div class="mp-progress-header">
+      <span>Phase Completion</span>
+      <span>${counts.done} / ${counts.total} completed (${pct}%)</span>
+    </div>
+    <div class="mp-progress-track" style="margin-bottom:12px;"><div class="mp-progress-fill" style="width:${pct}%;"></div></div>
+    ${headHtml}
+    ${groupsHtml}
+  `;
+}
+
+function renderMasterNotesTab() {
+  const notesVal = MP_STATE.progress.mistakeNotes || '';
+  return `
+    <div class="mp-notes-wrap">
+      <div class="mp-row-title" style="font-size:14.5px;">📓 Mistake Notebook & Weak-Spot Log</div>
+      <div class="mp-row-text">Log missed BNS/BNSS/BSA sections, dates, Maths/grammar rules, and mock test errors here. Auto-syncs across your phone, tablet, and laptop.</div>
+      <textarea id="mp-mistake-notes" placeholder="e.g.&#10;- BNSS Sec 43: Arrest without warrant edge cases&#10;- Maths: Profit & Loss successive discount shortcut&#10;- Malayalam: Sandhi rule exceptions">${escapeHtml(notesVal)}</textarea>
+      <div class="mp-notes-footer">
+        <span class="mp-sync-status" id="mp-sync-status">${escapeHtml(MP_STATE.notesStatus)}</span>
+        <button type="button" class="mp-save-btn" id="mp-save-notes-btn">💾 Save Notes</button>
+      </div>
+    </div>
+  `;
+}
+
+function bindMasterPlanEvents(container) {
+  const collapseBtn = container.querySelector('#mp-collapse-btn');
+  if (collapseBtn) {
+    collapseBtn.addEventListener('click', () => {
+      MP_STATE.collapsed = !MP_STATE.collapsed;
+      try { localStorage.setItem('mp_collapsed', MP_STATE.collapsed ? '1' : '0'); } catch (_) {}
+      renderMasterPlan();
+    });
+  }
+
+  container.querySelectorAll('[data-mp-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      MP_STATE.activeTab = btn.dataset.mpTab;
+      renderMasterPlan();
+    });
+  });
+
+  container.querySelectorAll('[data-mp-daily-id]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      toggleMasterDailyItem(MP_STATE.selectedDate, btn.dataset.mpDailyId);
+    });
+  });
+
+  container.querySelectorAll('[data-mp-phase-id]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      toggleMasterPhaseItem(btn.dataset.mpPhaseId);
+    });
+  });
+
+  const prevBtn = container.querySelector('#mp-prev-day');
+  if (prevBtn) prevBtn.addEventListener('click', () => {
+    MP_STATE.selectedDate = shiftDateKey(MP_STATE.selectedDate, -1);
+    renderMasterPlan();
+  });
+
+  const nextBtn = container.querySelector('#mp-next-day');
+  if (nextBtn) nextBtn.addEventListener('click', () => {
+    MP_STATE.selectedDate = shiftDateKey(MP_STATE.selectedDate, 1);
+    renderMasterPlan();
+  });
+
+  const todayBtn = container.querySelector('#mp-today-btn');
+  if (todayBtn) todayBtn.addEventListener('click', () => {
+    MP_STATE.selectedDate = getLocalDateKey(new Date());
+    renderMasterPlan();
+  });
+
+  const dateInput = container.querySelector('#mp-date-input');
+  if (dateInput) dateInput.addEventListener('change', (e) => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(e.target.value)) {
+      MP_STATE.selectedDate = e.target.value;
+      renderMasterPlan();
+    }
+  });
+
+  const notesArea = container.querySelector('#mp-mistake-notes');
+  if (notesArea) notesArea.addEventListener('input', (e) => {
+    scheduleMasterPlanNotesSave(e.target.value);
+  });
+
+  const saveNotesBtn = container.querySelector('#mp-save-notes-btn');
+  if (saveNotesBtn) saveNotesBtn.addEventListener('click', () => {
+    if (notesArea) MP_STATE.progress.mistakeNotes = notesArea.value;
+    MP_STATE.notesDirty = true;
+    flushMasterPlanNotes();
+  });
 }
 
 /* ─────────────────────────────────────────────

@@ -46,6 +46,10 @@ const userSchema = new mongoose.Schema({
     currentAmount: Number,
     category: String
   }],
+  masterPlan: {
+    type: Object,
+    default: () => ({ dailyChecks: {}, phaseChecks: {}, mistakeNotes: '' })
+  },
   createdAt: { type: Date, default: Date.now }
 });
 
