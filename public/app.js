@@ -2865,19 +2865,33 @@ function init3DAvatarCanvas() {
 }
 
 /* ─────────────────────────────────────────────
-   OWNER-ONLY MASTER STUDY & REVISION TRACKER
+   OWNER-ONLY MASTER STUDY & REVISION COMMAND CENTER
    (Zero plan data lives client-side; server enforces owner email)
    ───────────────────────────────────────────── */
 
 const MP_STATE = {
   plan: null,
-  progress: { dailyChecks: {}, phaseChecks: {}, mistakeNotes: '' },
+  progress: {
+    dailyChecks: {},
+    phaseChecks: {},
+    srChecks: {},
+    mockLogs: [],
+    mistakes: [],
+    mistakeNotes: ''
+  },
   activeTab: 'daily',
   selectedDate: getLocalDateKey(new Date()),
   collapsed: false,
   notesDirty: false,
   notesStatus: 'Synced ✓',
   notesTimer: null,
+  phaseFilter: 'all',
+  phaseSearch: '',
+  mistakeSubject: 'ALL',
+  mistakeSearch: '',
+  mistakeUnreviewedOnly: false,
+  mockPrefill: null,
+  liveTickTimer: null,
 };
 
 function getLocalDateKey(dateObj) {
@@ -2918,6 +2932,17 @@ function formatReadableDateKey(dateKey) {
   return dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+function formatMinutesLeft(mins) {
+  if (mins <= 0) return 'wrapping up';
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return h > 0 ? `${h}h ${m}m left` : `${m}m left`;
+}
+
+function formatHours(h) {
+  return Number.isInteger(h) ? `${h}.0h` : `${h.toFixed(1)}h`;
+}
+
 async function initMasterPlan() {
   const container = document.getElementById('master-plan-section');
   if (!container || !STATE.isMasterPlanOwner) return;
@@ -2929,13 +2954,12 @@ async function initMasterPlan() {
   await fetchMasterPlanData();
   if (!MP_STATE.plan) return;
 
-  // Inject mobile nav tab strictly for authorized owner
   const mobileNav = document.getElementById('mobile-nav-bar');
   if (mobileNav && !mobileNav.querySelector('[data-section="masterplan"]')) {
     const btn = document.createElement('button');
     btn.className = 'mobile-nav-btn';
     btn.dataset.section = 'masterplan';
-    btn.textContent = '🎯 PSC Plan';
+    btn.textContent = '🎯 Command';
     const firstBtn = mobileNav.querySelector('[data-section="all"]');
     if (firstBtn && firstBtn.nextSibling) {
       mobileNav.insertBefore(btn, firstBtn.nextSibling);
@@ -2946,6 +2970,16 @@ async function initMasterPlan() {
 
   container.style.display = 'block';
   renderMasterPlan();
+
+  if (MP_STATE.liveTickTimer) clearInterval(MP_STATE.liveTickTimer);
+  MP_STATE.liveTickTimer = setInterval(() => {
+    if (document.visibilityState === 'visible' && !MP_STATE.collapsed && MP_STATE.activeTab === 'daily') {
+      const ae = document.activeElement;
+      if (!ae || (ae.tagName !== 'INPUT' && ae.tagName !== 'TEXTAREA' && ae.tagName !== 'SELECT')) {
+        renderMasterPlan();
+      }
+    }
+  }, 60000);
 
   window.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
@@ -2971,12 +3005,15 @@ async function fetchMasterPlanData() {
     const data = await res.json();
     if (!data || !data.plan) return false;
     MP_STATE.plan = data.plan;
-    const serverProgress = data.progress || {};
+    const p = data.progress || {};
     MP_STATE.progress = {
-      dailyChecks: serverProgress.dailyChecks || {},
-      phaseChecks: serverProgress.phaseChecks || {},
-      mistakeNotes: MP_STATE.notesDirty ? MP_STATE.progress.mistakeNotes : (serverProgress.mistakeNotes || ''),
-      updatedAt: serverProgress.updatedAt || null
+      dailyChecks: p.dailyChecks || {},
+      phaseChecks: p.phaseChecks || {},
+      srChecks: p.srChecks || {},
+      mockLogs: Array.isArray(p.mockLogs) ? p.mockLogs : [],
+      mistakes: Array.isArray(p.mistakes) ? p.mistakes : [],
+      mistakeNotes: MP_STATE.notesDirty ? MP_STATE.progress.mistakeNotes : (p.mistakeNotes || ''),
+      updatedAt: p.updatedAt || null
     };
     return true;
   } catch (err) {
@@ -3010,13 +3047,83 @@ function getAllPhaseCounts() {
 }
 
 function getDailyCounts(dateKey) {
-  const total = (MP_STATE.plan?.dailyRoutine || []).length;
+  const routine = MP_STATE.plan?.dailyRoutine || [];
+  const total = routine.length;
   const dayMap = (MP_STATE.progress.dailyChecks && MP_STATE.progress.dailyChecks[dateKey]) || {};
   let done = 0;
-  (MP_STATE.plan?.dailyRoutine || []).forEach(item => {
-    if (dayMap[item.id]) done++;
+  let studyHoursDone = 0;
+  let studyHoursTotal = 0;
+  let studyBlocksDone = 0;
+
+  routine.forEach(item => {
+    const hrs = Number(item.studyHours) || 0;
+    studyHoursTotal += hrs;
+    if (dayMap[item.id]) {
+      done++;
+      studyHoursDone += hrs;
+      if (hrs > 0) studyBlocksDone++;
+    }
   });
-  return { done, total };
+  return { done, total, studyHoursDone, studyHoursTotal, studyBlocksDone };
+}
+
+function getStudyStreak() {
+  const todayKey = getLocalDateKey(new Date());
+  let streak = 0;
+  let cursor = todayKey;
+
+  // If today hasn't started yet, start counting from yesterday so streak isn't broken at 8 AM
+  if (getDailyCounts(cursor).studyBlocksDone === 0) {
+    cursor = shiftDateKey(cursor, -1);
+  }
+  for (let i = 0; i < 365; i++) {
+    if (getDailyCounts(cursor).studyBlocksDone > 0) {
+      streak++;
+      cursor = shiftDateKey(cursor, -1);
+    } else {
+      break;
+    }
+  }
+  return streak;
+}
+
+function getCurrentLiveBlock() {
+  const routine = MP_STATE.plan?.dailyRoutine || [];
+  const now = new Date();
+  const minsNow = now.getHours() * 60 + now.getMinutes();
+  for (const item of routine) {
+    if (typeof item.startMin === 'number' && typeof item.endMin === 'number') {
+      if (minsNow >= item.startMin && minsNow < item.endMin) {
+        return { item, minsLeft: item.endMin - minsNow, isLive: true };
+      }
+    }
+  }
+  // Fallback: next upcoming block
+  const upcoming = routine.find(item => typeof item.startMin === 'number' && item.startMin > minsNow);
+  if (upcoming) {
+    return { item: upcoming, minsLeft: upcoming.startMin - minsNow, isLive: false };
+  }
+  return null;
+}
+
+function getMockStats() {
+  const logs = MP_STATE.progress.mockLogs || [];
+  if (!logs.length) return { count: 0, avgScore: null, bestPct: null, avgAcc: null };
+  let sumPct = 0;
+  let bestPct = 0;
+  let sumAcc = 0;
+  logs.forEach(l => {
+    const pct = l.maxScore ? (Number(l.score) / Number(l.maxScore)) * 100 : 0;
+    sumPct += pct;
+    if (pct > bestPct) bestPct = pct;
+    sumAcc += Number(l.accuracy) || 0;
+  });
+  return {
+    count: logs.length,
+    avgScore: Math.round(sumPct / logs.length),
+    bestPct: Math.round(bestPct),
+    avgAcc: Math.round(sumAcc / logs.length)
+  };
 }
 
 function findPhaseItemForDate(dateKey) {
@@ -3024,7 +3131,16 @@ function findPhaseItemForDate(dateKey) {
     for (const group of phase.groups) {
       for (const item of group.items) {
         if (item.isoDate === dateKey) {
-          return { phase, item };
+          return { phase, item, exact: true };
+        }
+      }
+    }
+  }
+  for (const phase of (MP_STATE.plan?.phases || [])) {
+    for (const group of phase.groups) {
+      for (const item of group.items) {
+        if (item.startDate && item.endDate && dateKey >= item.startDate && dateKey <= item.endDate) {
+          return { phase, item, exact: false };
         }
       }
     }
@@ -3032,7 +3148,37 @@ function findPhaseItemForDate(dateKey) {
   return null;
 }
 
+function getSpacedRepetitionQueue(dateKey) {
+  const intervals = [
+    { days: 3, tag: 'Day 3 Recall', hint: '10m recall without peeking' },
+    { days: 7, tag: 'Day 7 MCQ', hint: '50–100 MCQs / review' },
+    { days: 30, tag: 'Day 30 Scan', hint: 'Cumulative scan & Mistake Notebook' }
+  ];
+  const queue = [];
+  intervals.forEach(iv => {
+    const pastDate = shiftDateKey(dateKey, -iv.days);
+    const matched = findPhaseItemForDate(pastDate);
+    if (matched && matched.exact) {
+      queue.push({
+        srKey: `d${iv.days}_${matched.item.id}`,
+        tag: iv.tag,
+        hint: iv.hint,
+        fromDate: matched.item.date,
+        summary: [matched.item.col1, matched.item.col2].filter(Boolean).join(' • ')
+      });
+    }
+  });
+  return queue;
+}
+
 async function toggleMasterDailyItem(dateKey, itemId) {
+  const todayKey = getLocalDateKey(new Date());
+  if (dateKey > todayKey) {
+    showToast(`🔒 Unlocks at 12:00 AM on ${formatReadableDateKey(dateKey)}`, '⏰');
+    playSound('uncheck');
+    return;
+  }
+
   if (!MP_STATE.progress.dailyChecks[dateKey]) {
     MP_STATE.progress.dailyChecks[dateKey] = {};
   }
@@ -3075,6 +3221,128 @@ async function toggleMasterPhaseItem(itemId) {
     MP_STATE.progress.phaseChecks[itemId] = prev;
     renderMasterPlan();
     showToast('Could not sync milestone — please check your connection.', '⚠️');
+  }
+}
+
+async function toggleMasterSrItem(dateKey, srKey) {
+  if (!MP_STATE.progress.srChecks) MP_STATE.progress.srChecks = {};
+  if (!MP_STATE.progress.srChecks[dateKey]) MP_STATE.progress.srChecks[dateKey] = {};
+  const prev = !!MP_STATE.progress.srChecks[dateKey][srKey];
+  const next = !prev;
+  MP_STATE.progress.srChecks[dateKey][srKey] = next;
+  playSound(next ? 'check' : 'uncheck');
+  renderMasterPlan();
+
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/toggle-sr'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ dateKey, srKey, checked: next })
+    });
+    if (!res.ok) throw new Error('Save failed');
+  } catch (err) {
+    MP_STATE.progress.srChecks[dateKey][srKey] = prev;
+    renderMasterPlan();
+    showToast('Could not sync revision item.', '⚠️');
+  }
+}
+
+async function addMasterMockLog(payload) {
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/mock/add'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('Failed');
+    const data = await res.json();
+    if (data.entry) {
+      MP_STATE.progress.mockLogs.unshift(data.entry);
+      MP_STATE.mockPrefill = null;
+      playSound('achievement');
+      showToast('Mock score logged & synced!', '📈');
+      renderMasterPlan();
+    }
+  } catch (err) {
+    showToast('Could not save mock score.', '⚠️');
+  }
+}
+
+async function deleteMasterMockLog(id) {
+  const prev = [...MP_STATE.progress.mockLogs];
+  MP_STATE.progress.mockLogs = prev.filter(m => m.id !== id);
+  renderMasterPlan();
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/mock/delete'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ id })
+    });
+    if (!res.ok) throw new Error('Failed');
+  } catch (err) {
+    MP_STATE.progress.mockLogs = prev;
+    renderMasterPlan();
+    showToast('Could not delete mock log.', '⚠️');
+  }
+}
+
+async function addMasterMistake(payload) {
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/mistake/add'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('Failed');
+    const data = await res.json();
+    if (data.entry) {
+      MP_STATE.progress.mistakes.unshift(data.entry);
+      playSound('check');
+      showToast('Mistake card saved!', '📓');
+      renderMasterPlan();
+    }
+  } catch (err) {
+    showToast('Could not save mistake card.', '⚠️');
+  }
+}
+
+async function toggleMasterMistake(id) {
+  const target = MP_STATE.progress.mistakes.find(m => m.id === id);
+  if (!target) return;
+  const prev = !!target.reviewed;
+  const next = !prev;
+  target.reviewed = next;
+  playSound(next ? 'check' : 'uncheck');
+  renderMasterPlan();
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/mistake/toggle'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ id, reviewed: next })
+    });
+    if (!res.ok) throw new Error('Failed');
+  } catch (err) {
+    target.reviewed = prev;
+    renderMasterPlan();
+    showToast('Could not update mistake status.', '⚠️');
+  }
+}
+
+async function deleteMasterMistake(id) {
+  const prev = [...MP_STATE.progress.mistakes];
+  MP_STATE.progress.mistakes = prev.filter(m => m.id !== id);
+  renderMasterPlan();
+  try {
+    const res = await fetch(getApiUrl('/api/master-plan/mistake/delete'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ id })
+    });
+    if (!res.ok) throw new Error('Failed');
+  } catch (err) {
+    MP_STATE.progress.mistakes = prev;
+    renderMasterPlan();
+    showToast('Could not delete mistake card.', '⚠️');
   }
 }
 
@@ -3124,21 +3392,47 @@ function renderMasterPlan() {
   const plan = MP_STATE.plan;
   if (!container || !plan) return;
 
-  const dailyCounts = getDailyCounts(MP_STATE.selectedDate);
-  const dailyPct = dailyCounts.total ? Math.round((dailyCounts.done / dailyCounts.total) * 100) : 0;
+  const todayKey = getLocalDateKey(new Date());
+  const selectedCounts = getDailyCounts(MP_STATE.selectedDate);
+  const todayCounts = getDailyCounts(todayKey);
+  const dailyPct = selectedCounts.total ? Math.round((selectedCounts.done / selectedCounts.total) * 100) : 0;
+  const hrsPct = todayCounts.studyHoursTotal ? Math.round((todayCounts.studyHoursDone / todayCounts.studyHoursTotal) * 100) : 0;
   const allPhases = getAllPhaseCounts();
   const phasePct = allPhases.total ? Math.round((allPhases.done / allPhases.total) * 100) : 0;
+  const streak = getStudyStreak();
+  const mockStats = getMockStats();
+  const unreviewedMistakes = (MP_STATE.progress.mistakes || []).filter(m => !m.reviewed).length;
 
-  const milestoneHtml = (plan.milestones || []).map(ms => {
-    const diff = daysUntilDate(ms.date);
-    const sub = diff > 0 ? `${diff} days left` : diff === 0 ? 'TODAY!' : `${Math.abs(diff)} days ago`;
-    return `
-      <div class="mp-stat-pill">
-        <span class="mp-stat-label">${escapeHtml(ms.label)}</span>
-        <span class="mp-stat-value">${escapeHtml(ms.display)}</span>
-        <span class="mp-stat-sub">${escapeHtml(sub)}</span>
+  const liveInfo = getCurrentLiveBlock();
+  let liveBannerHtml = '';
+  if (liveInfo) {
+    const todayDayMap = (MP_STATE.progress.dailyChecks && MP_STATE.progress.dailyChecks[todayKey]) || {};
+    const liveDone = !!todayDayMap[liveInfo.item.id];
+    const modeShift = todayKey >= '2027-01-25'
+      ? (liveInfo.item.postJan25 || liveInfo.item.action)
+      : (liveInfo.item.preJan23 || liveInfo.item.action);
+    liveBannerHtml = `
+      <div class="mp-live-banner">
+        <div class="mp-live-left">
+          <span class="mp-live-kicker">
+            ${liveInfo.isLive ? '<span class="mp-live-dot"></span> LIVE NOW' : '⏭ UP NEXT'}
+            • ${escapeHtml(liveInfo.item.time)} (${escapeHtml(formatMinutesLeft(liveInfo.minsLeft))})
+          </span>
+          <div class="mp-live-title">${escapeHtml(liveInfo.item.block)}</div>
+          <div class="mp-live-meta">${escapeHtml(modeShift)}</div>
+        </div>
+        <button type="button" class="mp-live-action ${liveDone ? 'done' : ''}" id="mp-live-toggle-btn" data-live-id="${escapeHtml(liveInfo.item.id)}">
+          ${liveDone ? '✓ Completed Today' : '✓ Mark Done Now'}
+        </button>
       </div>
     `;
+  }
+
+  const milestoneChips = (plan.milestones || []).map(ms => {
+    const diff = daysUntilDate(ms.date);
+    const label = diff > 0 ? `${diff}d left` : diff === 0 ? 'TODAY' : `${Math.abs(diff)}d ago`;
+    const urgent = diff >= 0 && diff <= 30;
+    return `<span class="mp-ms-chip ${urgent ? 'urgent' : ''}">${escapeHtml(ms.label)}: <strong>${escapeHtml(ms.display)} (${escapeHtml(label)})</strong></span>`;
   }).join('');
 
   const phaseTabButtons = (plan.phases || []).map(p => {
@@ -3151,38 +3445,49 @@ function renderMasterPlan() {
   if (!MP_STATE.collapsed) {
     let tabContentHtml = '';
     if (MP_STATE.activeTab === 'daily') {
-      tabContentHtml = renderMasterDailyTab(plan, dailyCounts, dailyPct);
+      tabContentHtml = renderMasterDailyTab(plan, selectedCounts, dailyPct, todayKey);
     } else if (MP_STATE.activeTab === 'revision') {
       tabContentHtml = renderMasterRevisionTab(plan);
+    } else if (MP_STATE.activeTab === 'mocks') {
+      tabContentHtml = renderMasterMocksTab(mockStats);
     } else if (MP_STATE.activeTab === 'mistakes') {
-      tabContentHtml = renderMasterNotesTab();
+      tabContentHtml = renderMasterMistakesTab(plan);
     } else {
       const activePhase = (plan.phases || []).find(p => p.id === MP_STATE.activeTab);
-      if (activePhase) tabContentHtml = renderMasterPhaseTab(activePhase);
+      if (activePhase) tabContentHtml = renderMasterPhaseTab(activePhase, todayKey);
     }
 
     bodyHtml = `
-      <div class="mp-strategy-box">
-        <strong>Core Strategy:</strong> ${escapeHtml(plan.coreStrategy)}
-      </div>
+      ${liveBannerHtml}
       <div class="mp-stats-strip">
         <div class="mp-stat-pill">
-          <span class="mp-stat-label">Routine (${escapeHtml(MP_STATE.selectedDate === getLocalDateKey(new Date()) ? 'Today' : MP_STATE.selectedDate)})</span>
-          <span class="mp-stat-value">${dailyCounts.done} / ${dailyCounts.total} (${dailyPct}%)</span>
-          <div class="mp-progress-track"><div class="mp-progress-fill" style="width:${dailyPct}%;"></div></div>
+          <span class="mp-stat-label">Study Hours Today</span>
+          <span class="mp-stat-value">${formatHours(todayCounts.studyHoursDone)} / ${formatHours(todayCounts.studyHoursTotal)}</span>
+          <div class="mp-progress-track"><div class="mp-progress-fill" style="width:${hrsPct}%;"></div></div>
+        </div>
+        <div class="mp-stat-pill">
+          <span class="mp-stat-label">Study Streak</span>
+          <span class="mp-stat-value">🔥 ${streak} day${streak === 1 ? '' : 's'}</span>
+          <span class="mp-stat-sub">${todayCounts.done}/${todayCounts.total} routine blocks today</span>
         </div>
         <div class="mp-stat-pill">
           <span class="mp-stat-label">8-Month Roadmap</span>
           <span class="mp-stat-value">${allPhases.done} / ${allPhases.total} (${phasePct}%)</span>
           <div class="mp-progress-track"><div class="mp-progress-fill" style="width:${phasePct}%;"></div></div>
         </div>
-        ${milestoneHtml}
+        <div class="mp-stat-pill">
+          <span class="mp-stat-label">Mock Average</span>
+          <span class="mp-stat-value">${mockStats.avgScore !== null ? `${mockStats.avgScore}%` : '--'}</span>
+          <span class="mp-stat-sub">${mockStats.count} logged${mockStats.bestPct !== null ? ` • Best ${mockStats.bestPct}%` : ''}</span>
+        </div>
       </div>
+      <div class="mp-milestone-strip">${milestoneChips}</div>
       <div class="mp-tabs" role="tablist">
-        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'daily' ? 'active' : ''}" data-mp-tab="daily">⏰ Daily (${dailyCounts.done}/${dailyCounts.total})</button>
-        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'revision' ? 'active' : ''}" data-mp-tab="revision">🔁 4-Layer Revision</button>
+        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'daily' ? 'active' : ''}" data-mp-tab="daily">⏰ Daily</button>
         ${phaseTabButtons}
-        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'mistakes' ? 'active' : ''}" data-mp-tab="mistakes">📓 Mistake Notebook</button>
+        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'mocks' ? 'active' : ''}" data-mp-tab="mocks">📝 Mocks (${mockStats.count})</button>
+        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'mistakes' ? 'active' : ''}" data-mp-tab="mistakes">📓 Mistakes (${unreviewedMistakes})</button>
+        <button type="button" class="mp-tab-btn ${MP_STATE.activeTab === 'revision' ? 'active' : ''}" data-mp-tab="revision">🔁 Rules</button>
       </div>
       <div class="mp-tab-body">${tabContentHtml}</div>
     `;
@@ -3195,7 +3500,7 @@ function renderMasterPlan() {
         <h2 class="mp-title">${escapeHtml(plan.title)}</h2>
         <p class="mp-subtitle">${escapeHtml(plan.subtitle)}</p>
       </div>
-      <button type="button" class="mp-collapse-btn" id="mp-collapse-btn">${MP_STATE.collapsed ? '▸ Expand Plan' : '▾ Collapse'}</button>
+      <button type="button" class="mp-collapse-btn" id="mp-collapse-btn">${MP_STATE.collapsed ? '▸ Expand Command' : '▾ Collapse'}</button>
     </div>
     ${bodyHtml}
   `;
@@ -3203,20 +3508,40 @@ function renderMasterPlan() {
   bindMasterPlanEvents(container);
 }
 
-function renderMasterDailyTab(plan, dailyCounts, dailyPct) {
+function renderMasterDailyTab(plan, dailyCounts, dailyPct, todayKey) {
   const dateKey = MP_STATE.selectedDate;
+  const isFutureDate = dateKey > todayKey;
   const dateObj = parseLocalDateKey(dateKey);
   const weekday = dateObj.getDay();
   const weekdayName = dateObj.toLocaleDateString('en-US', { weekday: 'short' });
   const rotationToday = (plan.weekdayRotation && plan.weekdayRotation[weekday]) || 'Review';
   const isPostJan25 = dateKey >= '2027-01-25';
   const isRestDay = dateKey === '2027-01-24';
+
   const modeBadge = isRestDay
     ? '<span class="mp-badge mp-badge-prelims">😴 Rest Day before Phase 2</span>'
     : isPostJan25
-      ? '<span class="mp-badge mp-badge-prelims">📚 Phase 2+ Mode: Degree Prelims + Big 3</span>'
+      ? '<span class="mp-badge mp-badge-prelims">📚 Phase 2+ Mode: Prelims + Big 3</span>'
       : '<span class="mp-badge mp-badge-si">⚡ Phase 1 Mode: SI Mains Priority</span>';
 
+  // 14-day mini consistency heatmap strip ending today (or selected date if past)
+  const stripBoxes = [];
+  for (let offset = 13; offset >= 0; offset--) {
+    const dk = shiftDateKey(todayKey, -offset);
+    const c = getDailyCounts(dk);
+    const pct = c.total ? Math.round((c.done / c.total) * 100) : 0;
+    const lvl = pct === 0 ? '' : pct < 45 ? 'lvl-1' : pct < 85 ? 'lvl-2' : 'lvl-3';
+    const dObj = parseLocalDateKey(dk);
+    const wShort = dObj.toLocaleDateString('en-US', { weekday: 'narrow' });
+    stripBoxes.push(`
+      <button type="button" class="mp-day-box ${lvl} ${dk === dateKey ? 'selected' : ''}" data-mp-jump-date="${dk}" title="${escapeHtml(formatReadableDateKey(dk))}: ${c.done}/${c.total} (${pct}%)">
+        <span>${escapeHtml(wShort)}</span>
+        <span class="mp-day-num">${dObj.getDate()}</span>
+      </button>
+    `);
+  }
+
+  // Syllabus Target card for selected date
   const matched = findPhaseItemForDate(dateKey);
   let targetCardHtml = '';
   if (matched) {
@@ -3225,10 +3550,10 @@ function renderMasterDailyTab(plan, dailyCounts, dailyPct) {
       <div class="mp-today-target">
         <button type="button" class="mp-check-btn ${tChecked ? 'checked' : ''}" data-mp-phase-id="${escapeHtml(matched.item.id)}" role="checkbox" aria-checked="${tChecked}">${tChecked ? '✓' : ''}</button>
         <div class="mp-today-target-body">
-          <div class="mp-today-target-label">📅 Syllabus Target — ${escapeHtml(matched.item.date)}</div>
+          <div class="mp-today-target-label">📅 ${matched.exact ? 'Today\'s Syllabus Target' : 'Active Week Focus'} — ${escapeHtml(matched.item.date)}</div>
           <div class="mp-today-target-grid">
-            <div><strong style="color:#fda4af;">SI Mains:</strong> ${escapeHtml(matched.item.col1)}</div>
-            ${matched.item.col2 ? `<div><strong style="color:#6ee7b7;">Prelims:</strong> ${escapeHtml(matched.item.col2)}</div>` : ''}
+            <div><strong style="color:#fda4af;">Focus:</strong> ${escapeHtml(matched.item.col1)}</div>
+            ${matched.item.col2 ? `<div><strong style="color:#6ee7b7;">Prelims / Big 3:</strong> ${escapeHtml(matched.item.col2)}</div>` : ''}
             ${matched.item.col3 ? `<div><strong style="color:#d8b4fe;">Special:</strong> ${escapeHtml(matched.item.col3)}</div>` : ''}
           </div>
         </div>
@@ -3236,9 +3561,38 @@ function renderMasterDailyTab(plan, dailyCounts, dailyPct) {
     `;
   }
 
+  // Auto Spaced-Repetition Queue (Day 3 / 7 / 30)
+  const srQueue = getSpacedRepetitionQueue(dateKey);
+  let srHtml = '';
+  if (srQueue.length > 0) {
+    const srDayMap = (MP_STATE.progress.srChecks && MP_STATE.progress.srChecks[dateKey]) || {};
+    const srItems = srQueue.map(sr => {
+      const checked = !!srDayMap[sr.srKey];
+      return `
+        <div class="mp-sr-item">
+          <button type="button" class="mp-check-btn ${checked ? 'checked' : ''}" style="width:30px !important;height:30px !important;min-width:30px !important;font-size:14px;" data-mp-sr-key="${escapeHtml(sr.srKey)}" role="checkbox" aria-checked="${checked}">${checked ? '✓' : ''}</button>
+          <div style="flex:1;min-width:0;">
+            <span class="mp-sr-tag">${escapeHtml(sr.tag)}</span>
+            <span class="mp-row-text" style="margin-left:6px;${checked ? 'text-decoration:line-through;opacity:0.65;' : ''}"><strong>${escapeHtml(sr.fromDate)}:</strong> ${escapeHtml(sr.summary)}</span>
+            <div class="mp-row-alt">${escapeHtml(sr.hint)}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+    srHtml = `
+      <div class="mp-sr-box">
+        <div class="mp-today-target-label" style="color:#d8b4fe;margin-bottom:6px;">🧠 Auto Spaced-Repetition Queue (Day 3 → 7 → 30)</div>
+        ${srItems}
+      </div>
+    `;
+  }
+
+  const now = new Date();
+  const minsNow = now.getHours() * 60 + now.getMinutes();
   const dayMap = (MP_STATE.progress.dailyChecks && MP_STATE.progress.dailyChecks[dateKey]) || {};
   const rowsHtml = (plan.dailyRoutine || []).map(item => {
     const isChecked = !!dayMap[item.id];
+    const isLiveNow = dateKey === todayKey && typeof item.startMin === 'number' && minsNow >= item.startMin && minsNow < item.endMin;
     let actionHtml = escapeHtml(item.action);
     if (item.preJan23 && item.postJan25) {
       if (isRestDay) {
@@ -3252,11 +3606,15 @@ function renderMasterDailyTab(plan, dailyCounts, dailyPct) {
       actionHtml = `<strong>${escapeHtml(weekdayName)} focus: ${escapeHtml(rotationToday)}</strong><span class="mp-row-alt">${escapeHtml(item.action)}</span>`;
     }
     return `
-      <div class="mp-row ${isChecked ? 'mp-checked' : ''}">
-        <button type="button" class="mp-check-btn ${isChecked ? 'checked' : ''}" data-mp-daily-id="${escapeHtml(item.id)}" role="checkbox" aria-checked="${isChecked}" aria-label="Toggle ${escapeHtml(item.block)}">${isChecked ? '✓' : ''}</button>
+      <div class="mp-row ${isChecked ? 'mp-checked' : ''} ${isLiveNow ? 'mp-row-live' : ''} ${isFutureDate ? 'mp-row-locked' : ''}">
+        <button type="button" class="mp-check-btn ${isChecked ? 'checked' : ''}" data-mp-daily-id="${escapeHtml(item.id)}" role="checkbox" aria-checked="${isChecked}" aria-label="Toggle ${escapeHtml(item.block)}">${isFutureDate ? '🔒' : isChecked ? '✓' : ''}</button>
         <div class="mp-row-content">
           <span class="mp-time-pill"><span class="mp-cat-dot mp-cat-${escapeHtml(item.category || 'study')}"></span>${escapeHtml(item.time)}</span>
-          <span class="mp-row-title">${escapeHtml(item.block)}</span>
+          <span class="mp-row-title">
+            ${escapeHtml(item.block)}
+            ${item.studyHours > 0 ? `<span class="mp-inline-pill mp-pill-hrs">${formatHours(item.studyHours)}</span>` : ''}
+            ${isLiveNow ? '<span class="mp-inline-pill mp-pill-live">NOW</span>' : ''}
+          </span>
           <span class="mp-row-text">${actionHtml}</span>
         </div>
       </div>
@@ -3273,13 +3631,21 @@ function renderMasterDailyTab(plan, dailyCounts, dailyPct) {
         <input type="date" id="mp-date-input" value="${escapeHtml(dateKey)}" aria-label="Jump to date">
       </div>
       <div class="mp-context-badges">
-        ${modeBadge}
+        ${isFutureDate ? '<span class="mp-badge mp-pill-lock">🔒 Preview — unlocks 12 AM</span>' : modeBadge}
         <span class="mp-badge mp-badge-rotation">🛡️ ${escapeHtml(weekdayName)}: ${escapeHtml(rotationToday)}</span>
       </div>
     </div>
+    <div class="mp-14day-wrap">
+      <div class="mp-progress-header" style="margin-bottom:0;">
+        <span>Last 14 Days Consistency</span>
+        <span style="color:#94a3b8;font-size:11px;">Tap any day to inspect or log</span>
+      </div>
+      <div class="mp-14day-strip">${stripBoxes.join('')}</div>
+    </div>
     ${targetCardHtml}
+    ${srHtml}
     <div class="mp-progress-header">
-      <span>Daily Master Routine (8:00 AM – 12:00 AM)</span>
+      <span>Daily Routine (${formatHours(dailyCounts.studyHoursDone)} / ${formatHours(dailyCounts.studyHoursTotal)} study)</span>
       <span>${dailyCounts.done} / ${dailyCounts.total} ticked (${dailyPct}%)</span>
     </div>
     <div class="mp-progress-track"><div class="mp-progress-fill" style="width:${dailyPct}%;"></div></div>
@@ -3287,30 +3653,14 @@ function renderMasterDailyTab(plan, dailyCounts, dailyPct) {
   `;
 }
 
-function renderMasterRevisionTab(plan) {
-  const cards = (plan.revisionLayers || []).map(r => `
-    <div class="mp-revision-card">
-      <div class="mp-row-title" style="font-size:14.5px;">${escapeHtml(r.layer)}</div>
-      <span class="mp-revision-when">⏱ ${escapeHtml(r.when)}</span>
-      <div class="mp-row-text">${escapeHtml(r.method)}</div>
-      ${r.altWhen ? `<div class="mp-row-alt">${escapeHtml(r.altWhen)}</div>` : ''}
-    </div>
-  `).join('');
-
-  return `
-    <div class="mp-progress-header">
-      <span>The 4-Layer Revision System (Non-Negotiable Rules)</span>
-    </div>
-    <div class="mp-revision-grid">${cards}</div>
-  `;
-}
-
-function renderMasterPhaseTab(phase) {
+function renderMasterPhaseTab(phase, todayKey) {
   const counts = getPhaseCounts(phase);
   const pct = counts.total ? Math.round((counts.done / counts.total) * 100) : 0;
   const cols = phase.columns || [];
   const isThreeCol = cols.length === 3;
   const checks = MP_STATE.progress.phaseChecks || {};
+  const q = MP_STATE.phaseSearch.trim().toLowerCase();
+  const filter = MP_STATE.phaseFilter;
 
   const headHtml = `
     <div class="mp-phase-grid-head ${isThreeCol ? 'cols-3' : ''}">
@@ -3322,18 +3672,38 @@ function renderMasterPhaseTab(phase) {
     </div>
   `;
 
+  let shownCount = 0;
   const groupsHtml = phase.groups.map(group => {
-    const itemsHtml = group.items.map(item => {
+    const filtered = group.items.filter(item => {
+      const done = !!checks[item.id];
+      if (filter === 'pending' && done) return false;
+      if (filter === 'done' && !done) return false;
+      if (filter === 'review' && item.type !== 'review' && item.type !== 'exam' && !item.isMock) return false;
+      if (q) {
+        const hay = `${item.date} ${item.col1} ${item.col2 || ''} ${item.col3 || ''} ${group.label}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!filtered.length) return '';
+    shownCount += filtered.length;
+
+    const itemsHtml = filtered.map(item => {
       const checked = !!checks[item.id];
+      const isActiveNow = item.startDate && item.endDate && todayKey >= item.startDate && todayKey <= item.endDate;
       const typeCls = item.type === 'review' ? 'mp-row-review' : item.type === 'exam' ? 'mp-row-exam' : item.type === 'sunday' ? 'mp-row-sunday' : '';
       return `
-        <div class="mp-row ${typeCls} ${checked ? 'mp-checked' : ''}">
+        <div class="mp-row ${typeCls} ${checked ? 'mp-checked' : ''} ${isActiveNow ? 'mp-row-active-week' : ''}">
           <button type="button" class="mp-check-btn ${checked ? 'checked' : ''}" data-mp-phase-id="${escapeHtml(item.id)}" role="checkbox" aria-checked="${checked}" aria-label="Toggle ${escapeHtml(item.date)}">${checked ? '✓' : ''}</button>
           <div class="mp-phase-cols ${isThreeCol ? 'cols-3' : ''}">
-            <div class="mp-phase-date">${escapeHtml(item.date)}</div>
+            <div class="mp-phase-date">
+              ${escapeHtml(item.date)}
+              ${isActiveNow ? '<span class="mp-inline-pill mp-pill-active">ACTIVE</span>' : ''}
+            </div>
             <div class="mp-row-text ${item.spanAll ? 'mp-phase-col-span' : ''}">
               <span class="mp-col-label">${escapeHtml(cols[1] || '')}</span>
               ${escapeHtml(item.col1)}
+              ${item.isMock ? `<div><button type="button" class="mp-mock-log-btn" data-mp-log-mock="${escapeHtml(item.mockLabel || item.date)}" data-mp-mock-date="${escapeHtml(item.startDate || todayKey)}">📝 Log Mock Score</button></div>` : ''}
             </div>
             ${!item.spanAll ? `
               <div class="mp-row-text">
@@ -3364,39 +3734,242 @@ function renderMasterPhaseTab(phase) {
       <span>${counts.done} / ${counts.total} completed (${pct}%)</span>
     </div>
     <div class="mp-progress-track" style="margin-bottom:12px;"><div class="mp-progress-fill" style="width:${pct}%;"></div></div>
-    ${headHtml}
-    ${groupsHtml}
+    <div class="mp-toolbar">
+      <input type="text" id="mp-phase-search" class="mp-search-input" placeholder="Search topic, Act, mock, or week..." value="${escapeHtml(MP_STATE.phaseSearch)}">
+      <button type="button" class="mp-filter-btn ${filter === 'all' ? 'active' : ''}" data-mp-filter="all">All</button>
+      <button type="button" class="mp-filter-btn ${filter === 'pending' ? 'active' : ''}" data-mp-filter="pending">Pending</button>
+      <button type="button" class="mp-filter-btn ${filter === 'done' ? 'active' : ''}" data-mp-filter="done">Done</button>
+      <button type="button" class="mp-filter-btn ${filter === 'review' ? 'active' : ''}" data-mp-filter="review">Reviews & Mocks</button>
+    </div>
+    ${shownCount > 0 ? `${headHtml}${groupsHtml}` : '<div class="mp-empty-state">No roadmap items match your current filter/search.</div>'}
   `;
 }
 
-function renderMasterNotesTab() {
-  const notesVal = MP_STATE.progress.mistakeNotes || '';
+function buildMockSvgChart(logs) {
+  if (!logs || logs.length < 2) {
+    return '<div class="mp-empty-state">Log at least 2 mocks to visualize your score trend line.</div>';
+  }
+  const ordered = [...logs].reverse();
+  const W = 560;
+  const H = 150;
+  const pad = { top: 18, right: 20, bottom: 26, left: 36 };
+  const cw = W - pad.left - pad.right;
+  const ch = H - pad.top - pad.bottom;
+
+  const points = ordered.map((l, idx) => {
+    const pct = l.maxScore ? clamp((Number(l.score) / Number(l.maxScore)) * 100, 0, 100) : 0;
+    const x = pad.left + (cw / (ordered.length - 1)) * idx;
+    const y = pad.top + ch * (1 - pct / 100);
+    return { x, y, pct: Math.round(pct), label: (l.date || '').slice(5) };
+  });
+
+  const linePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const areaPath = `${linePath} L${points[points.length - 1].x.toFixed(1)},${pad.top + ch} L${points[0].x.toFixed(1)},${pad.top + ch} Z`;
+  const gridLines = [0, 25, 50, 75, 100].map(v => {
+    const y = pad.top + ch * (1 - v / 100);
+    return `<line x1="${pad.left}" y1="${y}" x2="${W - pad.right}" y2="${y}" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+            <text x="${pad.left - 6}" y="${y + 4}" text-anchor="end" font-size="10" fill="#94a3b8">${v}%</text>`;
+  }).join('');
+  const dots = points.map(p => `
+    <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>
+    <text x="${p.x.toFixed(1)}" y="${Math.max(12, p.y - 8).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#f8fafc">${p.pct}%</text>
+    <text x="${p.x.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="#94a3b8">${escapeHtml(p.label)}</text>
+  `).join('');
+
   return `
+    <svg viewBox="0 0 ${W} ${H}" class="mp-svg-chart" role="img" aria-label="Mock test score trend chart">
+      <defs>
+        <linearGradient id="mpAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/>
+          <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+        </linearGradient>
+      </defs>
+      ${gridLines}
+      <path d="${areaPath}" fill="url(#mpAreaGrad)"/>
+      <path d="${linePath}" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round"/>
+      ${dots}
+    </svg>
+  `;
+}
+
+function renderMasterMocksTab(mockStats) {
+  const prefill = MP_STATE.mockPrefill || {};
+  const todayKey = getLocalDateKey(new Date());
+  const logs = MP_STATE.progress.mockLogs || [];
+
+  const listHtml = logs.length
+    ? logs.map(m => {
+        const pct = m.maxScore ? Math.round((Number(m.score) / Number(m.maxScore)) * 100) : 0;
+        const badgeColor = pct >= 75 ? '#34d399' : pct >= 55 ? '#fbbf24' : '#f87171';
+        return `
+          <div class="mp-log-card">
+            <div style="flex:1;min-width:0;">
+              <div class="mp-row-title">${escapeHtml(m.title)} <span class="mp-inline-pill" style="background:rgba(255,255,255,0.08);color:${badgeColor};border:1px solid ${badgeColor};">${escapeHtml(m.score)}/${escapeHtml(m.maxScore)} (${pct}%)</span></div>
+              <div class="mp-row-alt">📅 ${escapeHtml(m.date)} • Accuracy: ${escapeHtml(m.accuracy)}%</div>
+              ${m.weakAreas ? `<div class="mp-row-text" style="margin-top:4px;"><strong style="color:#fda4af;">Weak areas:</strong> ${escapeHtml(m.weakAreas)}</div>` : ''}
+            </div>
+            <button type="button" class="mp-del-btn" data-mp-del-mock="${escapeHtml(m.id)}">🗑</button>
+          </div>
+        `;
+      }).join('')
+    : '<div class="mp-empty-state">No mock tests logged yet. Use the form above (or tap "Log Mock Score" inside Phase 1–4) to start tracking your score trend.</div>';
+
+  return `
+    <div class="mp-stats-strip" style="margin-bottom:12px;">
+      <div class="mp-stat-pill"><span class="mp-stat-label">Mocks Logged</span><span class="mp-stat-value">${mockStats.count}</span></div>
+      <div class="mp-stat-pill"><span class="mp-stat-label">Average Score</span><span class="mp-stat-value">${mockStats.avgScore !== null ? `${mockStats.avgScore}%` : '--'}</span></div>
+      <div class="mp-stat-pill"><span class="mp-stat-label">Best Score</span><span class="mp-stat-value">${mockStats.bestPct !== null ? `${mockStats.bestPct}%` : '--'}</span></div>
+      <div class="mp-stat-pill"><span class="mp-stat-label">Avg Accuracy</span><span class="mp-stat-value">${mockStats.avgAcc !== null ? `${mockStats.avgAcc}%` : '--'}</span></div>
+    </div>
+    <div class="mp-form-card">
+      <div class="mp-row-title">➕ Log Mock Test Result</div>
+      <div class="mp-form-grid">
+        <div class="mp-field" style="grid-column: span 2;">
+          <label for="mp-mock-title">Mock Name</label>
+          <input type="text" id="mp-mock-title" placeholder="e.g. Mock Test 1" value="${escapeHtml(prefill.title || '')}">
+        </div>
+        <div class="mp-field">
+          <label for="mp-mock-score">Score</label>
+          <input type="number" id="mp-mock-score" step="0.25" min="0" placeholder="72">
+        </div>
+        <div class="mp-field">
+          <label for="mp-mock-max">Out Of</label>
+          <input type="number" id="mp-mock-max" min="1" value="100">
+        </div>
+        <div class="mp-field">
+          <label for="mp-mock-acc">Accuracy %</label>
+          <input type="number" id="mp-mock-acc" min="0" max="100" placeholder="80">
+        </div>
+        <div class="mp-field">
+          <label for="mp-mock-date">Date</label>
+          <input type="date" id="mp-mock-date" value="${escapeHtml(prefill.date || todayKey)}">
+        </div>
+      </div>
+      <div class="mp-field">
+        <label for="mp-mock-weak">Weak Areas / Action Items</label>
+        <input type="text" id="mp-mock-weak" placeholder="e.g. Key sections, arithmetic speed, weak topics">
+      </div>
+      <div><button type="button" class="mp-save-btn" id="mp-add-mock-btn">📈 Save Mock Result</button></div>
+    </div>
+    <div class="mp-chart-box">
+      <div class="mp-progress-header"><span>Score Trend (%)</span></div>
+      ${buildMockSvgChart(logs)}
+    </div>
+    <div class="mp-list">${listHtml}</div>
+  `;
+}
+
+function renderMasterMistakesTab(plan) {
+  const subjects = plan.mistakeSubjects || ['General'];
+  const all = MP_STATE.progress.mistakes || [];
+  const q = MP_STATE.mistakeSearch.trim().toLowerCase();
+
+  const filtered = all.filter(m => {
+    if (MP_STATE.mistakeSubject !== 'ALL' && m.subject !== MP_STATE.mistakeSubject) return false;
+    if (MP_STATE.mistakeUnreviewedOnly && m.reviewed) return false;
+    if (q) {
+      const hay = `${m.subject} ${m.topic} ${m.correction}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const subjectOpts = subjects.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+  const filterOpts = `<option value="ALL">All Subjects</option>` + subjects.map(s => `<option value="${escapeHtml(s)}" ${MP_STATE.mistakeSubject === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('');
+
+  const cardsHtml = filtered.length
+    ? filtered.map(m => `
+        <div class="mp-log-card ${m.reviewed ? 'reviewed' : ''}">
+          <button type="button" class="mp-check-btn ${m.reviewed ? 'checked' : ''}" data-mp-toggle-mistake="${escapeHtml(m.id)}" role="checkbox" aria-checked="${!!m.reviewed}" title="Mark reviewed">${m.reviewed ? '✓' : ''}</button>
+          <div style="flex:1;min-width:0;">
+            <div class="mp-row-title" style="${m.reviewed ? 'text-decoration:line-through;' : ''}">${escapeHtml(m.topic)}</div>
+            <div class="mp-row-alt"><span class="mp-sr-tag">${escapeHtml(m.subject)}</span> • ${escapeHtml(m.date || '')}</div>
+            ${m.correction ? `<div class="mp-row-text" style="margin-top:5px;">${escapeHtml(m.correction)}</div>` : ''}
+          </div>
+          <button type="button" class="mp-del-btn" data-mp-del-mistake="${escapeHtml(m.id)}">🗑</button>
+        </div>
+      `).join('')
+    : '<div class="mp-empty-state">No mistake cards match your filter yet. Add missed sections, dates, or Maths/grammar traps above!</div>';
+
+  return `
+    <div class="mp-form-card">
+      <div class="mp-row-title">➕ Add Mistake Card</div>
+      <div class="mp-form-grid">
+        <div class="mp-field">
+          <label for="mp-mistake-subject">Subject</label>
+          <select id="mp-mistake-subject">${subjectOpts}</select>
+        </div>
+        <div class="mp-field">
+          <label for="mp-mistake-topic">Topic / Section / Question</label>
+          <input type="text" id="mp-mistake-topic" placeholder="e.g. Section, date, or formula trap">
+        </div>
+      </div>
+      <div class="mp-field">
+        <label for="mp-mistake-correction">What I Missed / Correct Fact</label>
+        <textarea id="mp-mistake-correction" rows="2" placeholder="Write the exact correct rule, date, section penalty, or shortcut..."></textarea>
+      </div>
+      <div><button type="button" class="mp-save-btn" id="mp-add-mistake-btn">📓 Add to Mistake Notebook</button></div>
+    </div>
+    <div class="mp-toolbar">
+      <input type="text" id="mp-mistake-search" class="mp-search-input" placeholder="Search mistake cards..." value="${escapeHtml(MP_STATE.mistakeSearch)}">
+      <select id="mp-mistake-filter-subject" style="width:auto !important;padding:7px 10px !important;font-size:12px !important;border-radius:10px !important;">${filterOpts}</select>
+      <button type="button" class="mp-filter-btn ${MP_STATE.mistakeUnreviewedOnly ? 'active' : ''}" id="mp-mistake-unrev-btn">${MP_STATE.mistakeUnreviewedOnly ? '✓ Unreviewed Only' : 'Unreviewed Only'}</button>
+    </div>
+    <div class="mp-list" style="margin-bottom:16px;">${cardsHtml}</div>
     <div class="mp-notes-wrap">
-      <div class="mp-row-title" style="font-size:14.5px;">📓 Mistake Notebook & Weak-Spot Log</div>
-      <div class="mp-row-text">Log missed BNS/BNSS/BSA sections, dates, Maths/grammar rules, and mock test errors here. Auto-syncs across your phone, tablet, and laptop.</div>
-      <textarea id="mp-mistake-notes" placeholder="e.g.&#10;- BNSS Sec 43: Arrest without warrant edge cases&#10;- Maths: Profit & Loss successive discount shortcut&#10;- Malayalam: Sandhi rule exceptions">${escapeHtml(notesVal)}</textarea>
+      <div class="mp-row-title" style="font-size:13.5px;">📝 Freeform Scratchpad (Auto-Synced)</div>
+      <textarea id="mp-mistake-notes" placeholder="Quick rough notes, formulas, daily reminders...">${escapeHtml(MP_STATE.progress.mistakeNotes || '')}</textarea>
       <div class="mp-notes-footer">
         <span class="mp-sync-status" id="mp-sync-status">${escapeHtml(MP_STATE.notesStatus)}</span>
-        <button type="button" class="mp-save-btn" id="mp-save-notes-btn">💾 Save Notes</button>
+        <button type="button" class="mp-save-btn" id="mp-save-notes-btn">💾 Save Scratchpad</button>
       </div>
     </div>
   `;
 }
 
+function renderMasterRevisionTab(plan) {
+  const cards = (plan.revisionLayers || []).map(r => `
+    <div class="mp-revision-card">
+      <div class="mp-row-title" style="font-size:14.5px;">${escapeHtml(r.layer)}</div>
+      <span class="mp-revision-when">⏱ ${escapeHtml(r.when)}</span>
+      <div class="mp-row-text">${escapeHtml(r.method)}</div>
+    </div>
+  `).join('');
+
+  return `
+    <div class="mp-strategy-box">
+      <strong>Core Strategy:</strong> ${escapeHtml(plan.coreStrategy)}
+    </div>
+    <div class="mp-progress-header">
+      <span>The 4-Layer Revision System (Non-Negotiable Rules)</span>
+    </div>
+    <div class="mp-revision-grid">${cards}</div>
+  `;
+}
+
 function bindMasterPlanEvents(container) {
   const collapseBtn = container.querySelector('#mp-collapse-btn');
-  if (collapseBtn) {
-    collapseBtn.addEventListener('click', () => {
-      MP_STATE.collapsed = !MP_STATE.collapsed;
-      try { localStorage.setItem('mp_collapsed', MP_STATE.collapsed ? '1' : '0'); } catch (_) {}
-      renderMasterPlan();
-    });
-  }
+  if (collapseBtn) collapseBtn.addEventListener('click', () => {
+    MP_STATE.collapsed = !MP_STATE.collapsed;
+    try { localStorage.setItem('mp_collapsed', MP_STATE.collapsed ? '1' : '0'); } catch (_) {}
+    renderMasterPlan();
+  });
+
+  const liveBtn = container.querySelector('#mp-live-toggle-btn');
+  if (liveBtn) liveBtn.addEventListener('click', () => {
+    toggleMasterDailyItem(getLocalDateKey(new Date()), liveBtn.dataset.liveId);
+  });
 
   container.querySelectorAll('[data-mp-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
       MP_STATE.activeTab = btn.dataset.mpTab;
+      renderMasterPlan();
+    });
+  });
+
+  container.querySelectorAll('[data-mp-jump-date]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      MP_STATE.selectedDate = btn.dataset.mpJumpDate;
       renderMasterPlan();
     });
   });
@@ -3410,6 +3983,36 @@ function bindMasterPlanEvents(container) {
   container.querySelectorAll('[data-mp-phase-id]').forEach(btn => {
     btn.addEventListener('click', () => {
       toggleMasterPhaseItem(btn.dataset.mpPhaseId);
+    });
+  });
+
+  container.querySelectorAll('[data-mp-sr-key]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      toggleMasterSrItem(MP_STATE.selectedDate, btn.dataset.mpSrKey);
+    });
+  });
+
+  container.querySelectorAll('[data-mp-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      MP_STATE.phaseFilter = btn.dataset.mpFilter;
+      renderMasterPlan();
+    });
+  });
+
+  const phaseSearch = container.querySelector('#mp-phase-search');
+  if (phaseSearch) phaseSearch.addEventListener('input', (e) => {
+    const pos = e.target.selectionStart;
+    MP_STATE.phaseSearch = e.target.value;
+    renderMasterPlan();
+    const nextEl = container.querySelector('#mp-phase-search');
+    if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+  });
+
+  container.querySelectorAll('[data-mp-log-mock]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      MP_STATE.mockPrefill = { title: btn.dataset.mpLogMock, date: btn.dataset.mpMockDate };
+      MP_STATE.activeTab = 'mocks';
+      renderMasterPlan();
     });
   });
 
@@ -3437,6 +4040,66 @@ function bindMasterPlanEvents(container) {
       MP_STATE.selectedDate = e.target.value;
       renderMasterPlan();
     }
+  });
+
+  const addMockBtn = container.querySelector('#mp-add-mock-btn');
+  if (addMockBtn) addMockBtn.addEventListener('click', () => {
+    const title = (container.querySelector('#mp-mock-title')?.value || '').trim();
+    const score = parseFloat(container.querySelector('#mp-mock-score')?.value || '0');
+    const maxScore = parseFloat(container.querySelector('#mp-mock-max')?.value || '100');
+    const accuracy = parseFloat(container.querySelector('#mp-mock-acc')?.value || '0');
+    const date = container.querySelector('#mp-mock-date')?.value || getLocalDateKey(new Date());
+    const weakAreas = (container.querySelector('#mp-mock-weak')?.value || '').trim();
+    if (!title) {
+      showToast('Please enter a mock test name.', '⚠️');
+      return;
+    }
+    addMasterMockLog({ title, score, maxScore, accuracy, date, weakAreas });
+  });
+
+  container.querySelectorAll('[data-mp-del-mock]').forEach(btn => {
+    btn.addEventListener('click', () => deleteMasterMockLog(btn.dataset.mpDelMock));
+  });
+
+  const addMistakeBtn = container.querySelector('#mp-add-mistake-btn');
+  if (addMistakeBtn) addMistakeBtn.addEventListener('click', () => {
+    const subject = container.querySelector('#mp-mistake-subject')?.value || 'General';
+    const topic = (container.querySelector('#mp-mistake-topic')?.value || '').trim();
+    const correction = (container.querySelector('#mp-mistake-correction')?.value || '').trim();
+    if (!topic && !correction) {
+      showToast('Enter a topic or correction first.', '⚠️');
+      return;
+    }
+    addMasterMistake({ subject, topic, correction, date: getLocalDateKey(new Date()) });
+  });
+
+  container.querySelectorAll('[data-mp-toggle-mistake]').forEach(btn => {
+    btn.addEventListener('click', () => toggleMasterMistake(btn.dataset.mpToggleMistake));
+  });
+
+  container.querySelectorAll('[data-mp-del-mistake]').forEach(btn => {
+    btn.addEventListener('click', () => deleteMasterMistake(btn.dataset.mpDelMistake));
+  });
+
+  const mSearch = container.querySelector('#mp-mistake-search');
+  if (mSearch) mSearch.addEventListener('input', (e) => {
+    const pos = e.target.selectionStart;
+    MP_STATE.mistakeSearch = e.target.value;
+    renderMasterPlan();
+    const nextEl = container.querySelector('#mp-mistake-search');
+    if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+  });
+
+  const mFilterSub = container.querySelector('#mp-mistake-filter-subject');
+  if (mFilterSub) mFilterSub.addEventListener('change', (e) => {
+    MP_STATE.mistakeSubject = e.target.value;
+    renderMasterPlan();
+  });
+
+  const mUnrev = container.querySelector('#mp-mistake-unrev-btn');
+  if (mUnrev) mUnrev.addEventListener('click', () => {
+    MP_STATE.mistakeUnreviewedOnly = !MP_STATE.mistakeUnreviewedOnly;
+    renderMasterPlan();
   });
 
   const notesArea = container.querySelector('#mp-mistake-notes');

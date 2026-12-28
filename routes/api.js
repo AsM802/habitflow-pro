@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const User = require('../models/User');
 const HabitData = require('../models/HabitData');
@@ -21,9 +22,25 @@ function sanitizeProgress(raw) {
   return {
     dailyChecks: progress.dailyChecks && typeof progress.dailyChecks === 'object' ? progress.dailyChecks : {},
     phaseChecks: progress.phaseChecks && typeof progress.phaseChecks === 'object' ? progress.phaseChecks : {},
+    srChecks: progress.srChecks && typeof progress.srChecks === 'object' ? progress.srChecks : {},
+    mockLogs: Array.isArray(progress.mockLogs) ? progress.mockLogs : [],
+    mistakes: Array.isArray(progress.mistakes) ? progress.mistakes : [],
     mistakeNotes: typeof progress.mistakeNotes === 'string' ? progress.mistakeNotes : '',
     updatedAt: progress.updatedAt || null
   };
+}
+
+async function requireMasterPlanOwner(req, res) {
+  const user = await User.findById(req.userId).select('email masterPlan');
+  if (!user) {
+    res.status(404).json({ error: 'User not found' });
+    return null;
+  }
+  if (!isMasterPlanOwner(user)) {
+    res.status(403).json({ error: 'Forbidden' });
+    return null;
+  }
+  return user;
 }
 
 // Get tracker data for month/year
@@ -62,14 +79,11 @@ router.get('/data', async (req, res) => {
   }
 });
 
-// Private 8-Month Master Study Plan endpoints (strictly owner-only)
+// Private 8-Month Master Study Command Center endpoints (strictly owner-only)
 router.get('/master-plan', async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select('email masterPlan');
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    if (!isMasterPlanOwner(user)) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
 
     res.set('Cache-Control', 'no-store');
     res.json({
@@ -84,11 +98,8 @@ router.get('/master-plan', async (req, res) => {
 
 router.post('/master-plan/toggle-daily', async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select('email');
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    if (!isMasterPlanOwner(user)) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
 
     const { dateKey, itemId, checked } = req.body || {};
     if (typeof dateKey !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
@@ -115,11 +126,8 @@ router.post('/master-plan/toggle-daily', async (req, res) => {
 
 router.post('/master-plan/toggle-phase', async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select('email');
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    if (!isMasterPlanOwner(user)) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
 
     const { itemId, checked } = req.body || {};
     if (typeof itemId !== 'string' || !VALID_PHASE_IDS.has(itemId)) {
@@ -141,13 +149,38 @@ router.post('/master-plan/toggle-phase', async (req, res) => {
   }
 });
 
+router.post('/master-plan/toggle-sr', async (req, res) => {
+  try {
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
+
+    const { dateKey, srKey, checked } = req.body || {};
+    if (typeof dateKey !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      return res.status(400).json({ error: 'Invalid dateKey' });
+    }
+    if (typeof srKey !== 'string' || !/^[a-z0-9_]{2,40}$/i.test(srKey)) {
+      return res.status(400).json({ error: 'Invalid srKey' });
+    }
+
+    const now = new Date();
+    const fieldPath = `masterPlan.srChecks.${dateKey}.${srKey}`;
+    await User.findByIdAndUpdate(
+      req.userId,
+      { $set: { [fieldPath]: !!checked, 'masterPlan.updatedAt': now } },
+      { new: false }
+    );
+
+    res.json({ success: true, dateKey, srKey, checked: !!checked, updatedAt: now });
+  } catch (err) {
+    console.error('API /master-plan/toggle-sr error:', err);
+    res.status(500).json({ error: 'Server error saving revision check' });
+  }
+});
+
 router.post('/master-plan/notes', async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select('email');
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    if (!isMasterPlanOwner(user)) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
 
     const rawNotes = req.body && typeof req.body.mistakeNotes === 'string' ? req.body.mistakeNotes : '';
     const mistakeNotes = rawNotes.slice(0, 50000);
@@ -163,6 +196,152 @@ router.post('/master-plan/notes', async (req, res) => {
   } catch (err) {
     console.error('API /master-plan/notes error:', err);
     res.status(500).json({ error: 'Server error saving mistake notebook' });
+  }
+});
+
+router.post('/master-plan/mock/add', async (req, res) => {
+  try {
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
+
+    const body = req.body || {};
+    const title = String(body.title || '').trim().slice(0, 120);
+    const maxScore = Math.max(1, Math.min(1000, Number(body.maxScore) || 100));
+    const score = Math.max(0, Math.min(maxScore, Number(body.score) || 0));
+    const accuracy = Math.max(0, Math.min(100, Number(body.accuracy) || 0));
+    const weakAreas = String(body.weakAreas || '').trim().slice(0, 500);
+    const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+      ? body.date
+      : new Date().toISOString().slice(0, 10);
+
+    if (!title) {
+      return res.status(400).json({ error: 'Mock test name is required' });
+    }
+
+    const entry = {
+      id: 'mk_' + crypto.randomBytes(6).toString('hex'),
+      title,
+      score,
+      maxScore,
+      accuracy,
+      weakAreas,
+      date,
+      createdAt: new Date().toISOString()
+    };
+
+    const now = new Date();
+    await User.findByIdAndUpdate(req.userId, {
+      $push: { 'masterPlan.mockLogs': { $each: [entry], $position: 0 } },
+      $set: { 'masterPlan.updatedAt': now }
+    });
+
+    res.json({ success: true, entry, updatedAt: now });
+  } catch (err) {
+    console.error('API /master-plan/mock/add error:', err);
+    res.status(500).json({ error: 'Server error saving mock log' });
+  }
+});
+
+router.post('/master-plan/mock/delete', async (req, res) => {
+  try {
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
+
+    const id = req.body && typeof req.body.id === 'string' ? req.body.id : '';
+    if (!id) return res.status(400).json({ error: 'Invalid mock id' });
+
+    const now = new Date();
+    await User.findByIdAndUpdate(req.userId, {
+      $pull: { 'masterPlan.mockLogs': { id } },
+      $set: { 'masterPlan.updatedAt': now }
+    });
+
+    res.json({ success: true, id, updatedAt: now });
+  } catch (err) {
+    console.error('API /master-plan/mock/delete error:', err);
+    res.status(500).json({ error: 'Server error deleting mock log' });
+  }
+});
+
+router.post('/master-plan/mistake/add', async (req, res) => {
+  try {
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
+
+    const body = req.body || {};
+    const subject = String(body.subject || 'General').trim().slice(0, 80);
+    const topic = String(body.topic || '').trim().slice(0, 140);
+    const correction = String(body.correction || '').trim().slice(0, 1000);
+    const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+      ? body.date
+      : new Date().toISOString().slice(0, 10);
+
+    if (!topic && !correction) {
+      return res.status(400).json({ error: 'Please enter a topic or correction' });
+    }
+
+    const entry = {
+      id: 'ms_' + crypto.randomBytes(6).toString('hex'),
+      subject,
+      topic: topic || subject,
+      correction,
+      reviewed: false,
+      date,
+      createdAt: new Date().toISOString()
+    };
+
+    const now = new Date();
+    await User.findByIdAndUpdate(req.userId, {
+      $push: { 'masterPlan.mistakes': { $each: [entry], $position: 0 } },
+      $set: { 'masterPlan.updatedAt': now }
+    });
+
+    res.json({ success: true, entry, updatedAt: now });
+  } catch (err) {
+    console.error('API /master-plan/mistake/add error:', err);
+    res.status(500).json({ error: 'Server error saving mistake' });
+  }
+});
+
+router.post('/master-plan/mistake/toggle', async (req, res) => {
+  try {
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
+
+    const { id, reviewed } = req.body || {};
+    if (typeof id !== 'string' || !id) return res.status(400).json({ error: 'Invalid mistake id' });
+
+    const now = new Date();
+    await User.updateOne(
+      { _id: req.userId, 'masterPlan.mistakes.id': id },
+      { $set: { 'masterPlan.mistakes.$.reviewed': !!reviewed, 'masterPlan.updatedAt': now } }
+    );
+
+    res.json({ success: true, id, reviewed: !!reviewed, updatedAt: now });
+  } catch (err) {
+    console.error('API /master-plan/mistake/toggle error:', err);
+    res.status(500).json({ error: 'Server error updating mistake' });
+  }
+});
+
+router.post('/master-plan/mistake/delete', async (req, res) => {
+  try {
+    const user = await requireMasterPlanOwner(req, res);
+    if (!user) return;
+
+    const id = req.body && typeof req.body.id === 'string' ? req.body.id : '';
+    if (!id) return res.status(400).json({ error: 'Invalid mistake id' });
+
+    const now = new Date();
+    await User.findByIdAndUpdate(req.userId, {
+      $pull: { 'masterPlan.mistakes': { id } },
+      $set: { 'masterPlan.updatedAt': now }
+    });
+
+    res.json({ success: true, id, updatedAt: now });
+  } catch (err) {
+    console.error('API /master-plan/mistake/delete error:', err);
+    res.status(500).json({ error: 'Server error deleting mistake' });
   }
 });
 
